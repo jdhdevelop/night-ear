@@ -19,6 +19,7 @@ MIN_SEG_MS = 1200
 ROOT = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else None
 PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 8765
 CLIPS = os.path.join(ROOT, "clips") if ROOT else None
+TRASH = os.path.join(ROOT, ".trash") if ROOT else None
 STATE_FILE = os.path.join(ROOT, "labels.json") if ROOT else None
 
 if not ROOT or not os.path.isdir(CLIPS):
@@ -72,6 +73,7 @@ def build_clips():
             "duration_ms": int(r["duration_ms"]),
             "auto_label": LABELS.index(r["auto_label"]) if r["auto_label"] in LABELS else 3,
             "label": o.get("label"), "starred": bool(o.get("star", False)),
+            "deleted": bool(o.get("deleted", False)), "skip": bool(o.get("skip", False)),
             "cut": False, "parent": None,
         })
 
@@ -88,6 +90,7 @@ def build_clips():
                 "duration_ms": seg["duration_ms"],
                 "auto_label": LABELS.index(parent["auto_label"]) if parent["auto_label"] in LABELS else 3,
                 "label": o.get("label", seg["label"]), "starred": bool(o.get("star", False)),
+                "deleted": bool(o.get("deleted", False)), "skip": bool(o.get("skip", False)),
                 "cut": True, "parent": pid,
             })
 
@@ -164,6 +167,8 @@ class Handler(BaseHTTPRequestHandler):
             name = safe_file(parse_qs(u.query).get("file", [""])[0])
             path = os.path.join(CLIPS, name)
             if not os.path.isfile(path):
+                path = os.path.join(TRASH, name)
+            if not os.path.isfile(path):
                 self.send_error(404); return
             with open(path, "rb") as f:
                 b = f.read()
@@ -226,11 +231,37 @@ class Handler(BaseHTTPRequestHandler):
             save_state(state)
             self.send_json({"ok": True})
 
-        elif u.path == "/api/export":
+        elif u.path in ("/api/delete", "/api/restore"):
             clips, _ = build_clips()
+            hit = next((c for c in clips if c["id"] == d["id"]), None)
+            if not hit:
+                self.send_json({"error": "找不到片段"}, 404); return
+            restore = u.path == "/api/restore"
+            src = os.path.join(TRASH if restore else CLIPS, safe_file(hit["file"]))
+            dst = os.path.join(CLIPS if restore else TRASH, safe_file(hit["file"]))
+            if os.path.isfile(src):
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                if os.path.exists(dst):
+                    os.remove(dst)
+                shutil.move(src, dst)
+            o = state["overrides"].setdefault(d["id"], {})
+            o["deleted"] = not restore
+            save_state(state)
+            self.send_json({"ok": True, "deleted": not restore})
+
+        elif u.path == "/api/skip":
+            o = state["overrides"].setdefault(d["id"], {})
+            o["skip"] = bool(d.get("skip"))
+            save_state(state)
+            self.send_json({"ok": True, "skip": o["skip"]})
+
+        elif u.path == "/api/export":
+            all_clips, _ = build_clips()
+            deleted = [c for c in all_clips if c["deleted"]]
+            clips = [c for c in all_clips if not c["deleted"]]
             cols = ["clip_id", "time", "night", "duration_ms", "auto_label",
                     "human_label", "final_label", "label_source", "starred",
-                    "active_s", "low_ratio", "pitch_ratio", "high_ratio",
+                    "exclude", "active_s", "low_ratio", "pitch_ratio", "high_ratio",
                     "volume_cv", "file"]
             base = {r["clip_id"]: r for r in read_manifest()}
             with open(os.path.join(ROOT, "manifest.labeled.tsv"), "w",
@@ -247,13 +278,16 @@ class Handler(BaseHTTPRequestHandler):
                         "final_label": LABELS[lab],
                         "label_source": "human" if c["label"] is not None else "auto",
                         "starred": "true" if c["starred"] else "false",
+                        "exclude": "true" if c["skip"] else "false",
                         "active_s": src.get("active_s", ""), "low_ratio": src.get("low_ratio", ""),
                         "pitch_ratio": src.get("pitch_ratio", ""), "high_ratio": src.get("high_ratio", ""),
                         "volume_cv": src.get("volume_cv", ""), "file": c["file"],
                     })
             human = sum(1 for c in clips if c["label"] is not None)
+            skipped = sum(1 for c in clips if c["skip"])
             self.send_json({"ok": True, "path": os.path.join(ROOT, "manifest.labeled.tsv"),
-                            "clips": len(clips), "human": human})
+                            "clips": len(clips), "human": human,
+                            "skipped": skipped, "deleted": len(deleted)})
         else:
             self.send_error(404)
 

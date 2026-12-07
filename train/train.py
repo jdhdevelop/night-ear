@@ -21,10 +21,12 @@ NAMES = {"snore": "鼾声", "grind": "磨牙", "voice": "人声", "other": "其�
 
 
 def load_manifest(dataset):
-    path = os.path.join(dataset, "manifest.tsv")
+    # 优先读打标台导出的清单（含人工标签、exclude、已删片段过滤），否则退回原始清单
+    labeled = os.path.join(dataset, "manifest.labeled.tsv")
+    path = labeled if os.path.exists(labeled) else os.path.join(dataset, "manifest.tsv")
     with open(path, encoding="utf-8") as f:
         rows = list(csv.DictReader(f, delimiter="\t"))
-    return rows
+    return rows, path
 
 
 def wav_features(path, sr_target=16000, n_mfcc=13):
@@ -96,7 +98,11 @@ def wav_features(path, sr_target=16000, n_mfcc=13):
 def build_dataset(dataset, rows):
     X, y, groups, ids = [], [], [], []
     skipped = 0
+    excluded = 0
     for r in rows:
+        if str(r.get("exclude", "")).lower() == "true":
+            excluded += 1
+            continue
         lab = r["final_label"]
         if lab not in LABELS:
             skipped += 1
@@ -113,6 +119,8 @@ def build_dataset(dataset, rows):
         y.append(lab)
         groups.append(r["night"])
         ids.append(r["clip_id"])
+    if excluded:
+        print(f"排除 {excluded} 条（打标台标记 exclude=true，不参与训练）")
     if skipped:
         print(f"跳过 {skipped} 条（标签非法或文件缺失）")
     return np.array(X), np.array(y), np.array(groups), ids
@@ -158,8 +166,8 @@ def main():
     ap.add_argument("--binary", action="store_true", help="磨牙 vs 其他 二分类")
     args = ap.parse_args()
 
-    rows = load_manifest(args.dataset)
-    print(f"读取 {len(rows)} 条片段")
+    rows, src = load_manifest(args.dataset)
+    print(f"读取 {len(rows)} 条片段（来源 {os.path.basename(src)}）")
     human = sum(1 for r in rows if r["label_source"] == "human")
     print(f"人工确认：{human} 条（{100 * human / max(len(rows), 1):.1f}%）")
     X, y, groups, _ = build_dataset(args.dataset, rows)

@@ -21,7 +21,9 @@ python tools/labeler/server.py nightear-dataset-20261207-1022 8765
 | 空格 | 播放 / 暂停 |
 | 1 / 2 / 3 / 4 | 标为 鼾声 / 磨牙 / 人声 / 其他 |
 | S | 切换星标 |
+| X | 切换「不计入训练」 |
 | C | 进入 / 退出切割模式 |
+| Del | 删除这段（移到回收站） |
 | ← / → | 上一段 / 下一段 |
 
 ## 标注规则
@@ -39,10 +41,16 @@ python tools/labeler/server.py nightear-dataset-20261207-1022 8765
 - 切点尽量落在安静处；任一侧短于 1.2 秒会被拒绝（太短的片段频谱估计不稳）。
 - 误切可用「撤销切割」还原，原始 WAV 始终保留。
 
+## 不计入训练与删除
+
+- **不计入训练**（`X`）：声音可用但质量存疑（太吵、截断、拿不准），切点/标签先留着。导出清单保留该行并写 `exclude=true`，训练脚本跳过它，WAV 不删。左侧「不训练」筛选可集中查看。
+- **删除**（`Del`）：确认后把 WAV 移到数据集的 `.trash/`，导出清单不再包含它。左侧「回收站」筛选能查看并「还原」。原始 WAV 不物理销毁，误删可恢复。
+
 ## 产物
 
-- `labels.json`：标注与切割状态，可中断后继续。
-- `manifest.labeled.tsv`：导出清单，`label_source=human` 表示人工标签，训练脚本据此区分自动预标注。
+- `labels.json`：标注、星标、排除、删除、切割状态，可中断后继续。
+- `manifest.labeled.tsv`：导出清单。`label_source=human` 表示人工标签；`exclude=true` 表示不参与训练；已删除片段不写入。`train/train.py` 会按 `exclude` 列过滤。
 - `clips/`：切割生成的子片段，原始 WAV 不改动。
+- `.trash/`：被删除片段的 WAV，可从回收站还原。
 
-数据目录里的原始 `manifest.tsv` 和各原始 WAV 不会被修改。
+数据目录里的原始 `manifest.tsv` 和各原始 WAV 不会被修改（删到 `.trash/` 的除外，可还原）。
