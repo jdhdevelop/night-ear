@@ -1,0 +1,26 @@
+# Python 训练环境
+.venv/
+__pycache__/
+*.pyc
+
+# 临时分析与构建产物
+_tmp/
+build/
+*.class
+*.jar
+*.dex
+
+# 真实录音数据集（隐私，绝不入库）
+nightear-dataset-*/
+*.zip
+clips/
+
+# 签名与安装包（APK 经 GitHub Releases 发布）
+*.apk
+*.apk.idsig
+*.jks
+*.keystore
+
+# 系统文件
+.DS_Store
+Thumbs.db
