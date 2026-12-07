@@ -114,6 +114,7 @@ kbd{background:var(--bg);border:1px solid var(--line);border-radius:4px;padding:
 <script>
 const COLOR=["#9db0ff","#78e3c2","#ffb570","#b0bdd4"];
 let state={clips:[],labels:[],names:{}},cur=null,filter="all",decoded=null,cutMode=false,cutMs=0;
+let delArmed=false,delArmTimer=null;
 const $=id=>document.getElementById(id);
 const api=(p,opt)=>fetch(p,opt).then(r=>r.json());
 const post=(p,d)=>api(p,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(d)});
@@ -161,6 +162,7 @@ function renderList(){
 }
 
 function select(c){
+  if(typeof disarmDel==="function")disarmDel();
   cur=c;renderList();$("empty").style.display="none";$("detail").style.display="block";
   $("meta").innerHTML=`片段 <b>${c.id}</b> · ${c.time} · 夜 ${c.night} · ${(c.duration_ms/1000).toFixed(2)} 秒 · 自动判定 <b>${state.names[state.labels[c.auto_label]]}</b>`;
   if(audio){audio.pause();audio.src="";}
@@ -275,7 +277,16 @@ function removeCur(restore){
     }
   })
 }
-$("delBtn").onclick=()=>{if(cur && confirm("删除这段？文件移到 .trash/ 可还原，导出清单将不包含它。"))removeCur(false)};
+function disarmDel(){delArmed=false;clearTimeout(delArmTimer);$("delBtn").textContent="删除这段";$("delBtn").classList.remove("on")}
+$("delBtn").onclick=()=>{
+  if(!cur)return;
+  if(!delArmed){
+    delArmed=true;$("delBtn").textContent="再点一次确认删除";$("delBtn").classList.add("on");
+    delArmTimer=setTimeout(disarmDel,4000);
+  }else{
+    disarmDel();removeCur(false);
+  }
+};
 $("restoreBtn").onclick=()=>removeCur(true);
 $("export").onclick=()=>post("/api/export",{}).then(r=>toast("已导出 "+r.clips+" 段（人工 "+r.human+"、排除 "+r.skipped+"、已删 "+r.deleted+"）→ manifest.labeled.tsv"));
 $("refresh").onclick=()=>load();
