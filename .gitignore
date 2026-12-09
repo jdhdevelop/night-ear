@@ -15,6 +15,10 @@ nightear-dataset-*/
 *.zip
 clips/
 
+# 训练中间产物：由本机真实录音训练所得，仓库只保留 App 运行所需的 assets/grind.model
+dist/
+train/models/
+
 # 签名与安装包（APK 经 GitHub Releases 发布）
 *.apk
 *.apk.idsig

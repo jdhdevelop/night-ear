@@ -12,22 +12,60 @@ import os, sys, json, csv, wave, shutil, datetime
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 
-LABELS = ["snore", "grind", "voice", "other"]
-NAMES = {"snore": "鼾声", "grind": "磨牙", "voice": "人声", "other": "其他"}
+LABELS = ["snore", "grind", "voice", "other", "turn"]
+NAMES = {"snore": "鼾声", "grind": "磨牙", "voice": "人声", "other": "其他", "turn": "翻身"}
 MIN_SEG_MS = 1200
 
-ROOT = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else None
 PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 8765
-CLIPS = os.path.join(ROOT, "clips") if ROOT else None
-TRASH = os.path.join(ROOT, ".trash") if ROOT else None
-STATE_FILE = os.path.join(ROOT, "labels.json") if ROOT else None
+# 数据集父目录：默认取 NightEar 项目根，可用第三个参数或环境变量覆盖
+LABELER_BASE = os.path.abspath(sys.argv[3]) if len(sys.argv) > 3 else \
+    os.environ.get("LABELER_BASE", os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
+ROOT = None
+CLIPS = TRASH = STATE_FILE = None
 
-if not ROOT or not os.path.isdir(CLIPS):
-    print("用法: python tools/labeler/server.py <数据集目录> [端口]")
-    sys.exit(1)
+
+def set_root(path):
+    """切换当前数据集，重建所有派生路径。"""
+    global ROOT, CLIPS, TRASH, STATE_FILE
+    p = os.path.abspath(path)
+    if not os.path.isdir(os.path.join(p, "clips")):
+        raise ValueError("目录里没有 clips/：" + p)
+    ROOT, CLIPS = p, os.path.join(p, "clips")
+    TRASH = os.path.join(p, ".trash")
+    STATE_FILE = os.path.join(p, "labels.json")
+
+
+def list_datasets():
+    """列出父目录下所有带 clips/ 的数据集，最新的排前面。"""
+    out = []
+    if not os.path.isdir(LABELER_BASE):
+        return out
+    for name in os.listdir(LABELER_BASE):
+        p = os.path.join(LABELER_BASE, name)
+        if not os.path.isdir(os.path.join(p, "clips")):
+            continue
+        n = len([f for f in os.listdir(os.path.join(p, "clips")) if f.lower().endswith(".wav")])
+        labeled = os.path.exists(os.path.join(p, "manifest.labeled.tsv"))
+        out.append({"name": name, "clips": n, "labeled": labeled,
+                    "mtime": os.path.getmtime(p)})
+    out.sort(key=lambda x: -x["mtime"])
+    return out
+
+
+if len(sys.argv) > 1:
+    set_root(sys.argv[1])
+else:
+    ds = list_datasets()
+    if not ds:
+        print("用法: python tools/labeler/server.py <数据集目录> [端口] [父目录]")
+        print("或先放一个含 clips/ 的数据集到 " + LABELER_BASE)
+        sys.exit(1)
+    set_root(os.path.join(LABELER_BASE, ds[0]["name"]))
 
 
 def load_state():
+    if STATE_FILE is None:
+        return {"overrides": {}, "cuts": {}}
     if os.path.exists(STATE_FILE):
         with open(STATE_FILE, encoding="utf-8") as f:
             return json.load(f)
@@ -46,6 +84,32 @@ def read_manifest():
         return list(csv.DictReader(f, delimiter="\t"))
 
 
+PRED_FILES = ("infer.tsv", "infer结果.tsv", "predictions.tsv")
+
+
+def prediction_file():
+    for name in PRED_FILES:
+        p = os.path.join(ROOT, name)
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+def read_predictions():
+    """读 infer.py 的输出：{file: (p_grind, pred)}，找不到返回空。"""
+    path = prediction_file()
+    if not path:
+        return {}
+    out = {}
+    with open(path, encoding="utf-8") as f:
+        for r in csv.DictReader(f, delimiter="\t"):
+            try:
+                out[r["file"]] = (float(r["p_grind"]), r["pred"])
+            except (ValueError, KeyError):
+                continue
+    return out
+
+
 def night_of(time_str, plus_ms=0):
     t = datetime.datetime.fromisoformat(time_str)
     if plus_ms:
@@ -59,14 +123,21 @@ def night_of(time_str, plus_ms=0):
 def build_clips():
     state = load_state()
     rows = read_manifest()
+    preds = read_predictions()
     by_id = {r["clip_id"]: r for r in rows}
     out = []
     cut_parents = set(state["cuts"].keys())
+
+    def pred_of(name):
+        p = preds.get(name)
+        return (None, None) if p is None else p
+
 
     for r in rows:
         if r["clip_id"] in cut_parents:
             continue
         o = state["overrides"].get(r["clip_id"], {})
+        mp, mlab = pred_of(r["file"])
         out.append({
             "id": r["clip_id"], "file": r["file"],
             "time": r["time"], "night": r["night"],
@@ -75,6 +146,7 @@ def build_clips():
             "label": o.get("label"), "starred": bool(o.get("star", False)),
             "deleted": bool(o.get("deleted", False)), "skip": bool(o.get("skip", False)),
             "cut": False, "parent": None,
+            "model_p": mp, "model_label": mlab,
         })
 
     for pid, c in state["cuts"].items():
@@ -84,6 +156,7 @@ def build_clips():
         for side in ("left", "right"):
             seg = c[side]
             o = state["overrides"].get(seg["id"], {})
+            mp, mlab = pred_of(seg["file"])
             out.append({
                 "id": seg["id"], "file": seg["file"],
                 "time": seg["time"], "night": seg["night"],
@@ -92,6 +165,7 @@ def build_clips():
                 "label": o.get("label", seg["label"]), "starred": bool(o.get("star", False)),
                 "deleted": bool(o.get("deleted", False)), "skip": bool(o.get("skip", False)),
                 "cut": True, "parent": pid,
+                "model_p": mp, "model_label": mlab,
             })
 
     out.sort(key=lambda x: x["time"])
@@ -161,8 +235,12 @@ class Handler(BaseHTTPRequestHandler):
         elif u.path == "/api/state":
             clips, state = build_clips()
             self.send_json({"clips": clips, "root": ROOT,
+                            "datasets": list_datasets(),
+                            "has_model": prediction_file() is not None,
                             "min_seg_ms": MIN_SEG_MS,
                             "names": NAMES, "labels": LABELS})
+        elif u.path == "/api/datasets":
+            self.send_json({"current": ROOT, "datasets": list_datasets()})
         elif u.path == "/api/wav":
             name = safe_file(parse_qs(u.query).get("file", [""])[0])
             path = os.path.join(CLIPS, name)
@@ -183,11 +261,20 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         u = urlparse(self.path)
         d = self.body()
+
+        if u.path == "/api/switch":
+            name = os.path.basename(d.get("name", ""))
+            try:
+                set_root(os.path.join(LABELER_BASE, name))
+            except ValueError as e:
+                self.send_json({"error": str(e)}, 400); return
+            self.send_json({"ok": True, "root": ROOT}); return
+
         state = load_state()
 
         if u.path == "/api/label":
             lab = d.get("label")
-            if lab is not None and (not isinstance(lab, int) or lab < 0 or lab > 3):
+            if lab is not None and (not isinstance(lab, int) or lab < 0 or lab > len(LABELS)-1):
                 self.send_json({"error": "非法标签"}, 400); return
             o = state["overrides"].setdefault(d["id"], {})
             if lab is None:

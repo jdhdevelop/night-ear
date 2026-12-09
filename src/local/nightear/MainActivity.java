@@ -32,7 +32,7 @@ public final class MainActivity extends Activity {
     private static final String[] LABEL={"snore","grind","voice","other"}, NAME={"鼾声","磨牙","人声","其他"};
     private static final Pattern FILE=Pattern.compile("(\\d+)_(snore|grind|voice|other)\\.wav");
     private static final DateTimeFormatter CLOCK=DateTimeFormatter.ofPattern("HH:mm:ss", Locale.CHINA);
-    private static final int PERMS=51, EXPORT_WAV=52, EXPORT_DATASET=53;
+    private static final int PERMS=51, EXPORT_WAV=52, EXPORT_DATASET=53, IMPORT_MODEL=54;
     private static final String KEY_CONSENT="consent_once";
     static final String ACTION_AUTO_START="local.nightear.AUTO_START";
     private static final ExecutorService fileWorker=Executors.newSingleThreadExecutor();
@@ -42,6 +42,8 @@ public final class MainActivity extends Activity {
     private long seenRevision;
     private String exportName;
     private boolean datasetExport;
+    /** 待导出的片段集合；null 表示沿用旧的「全部」行为。 */
+    private List<Clip> exportClips;
     private Button batch;
     private AlertDialog selectionDialog, deleteDialog;
     private boolean wasLocked;
@@ -52,8 +54,10 @@ public final class MainActivity extends Activity {
     private LocalDate night;
     private List<Clip> clips=Collections.emptyList();
     private final ClipAdapter adapter=new ClipAdapter();
-    private TextView state, details, summary, statusPill, warnText, evidenceNote, inventory, digestNote, scheduleLine;
-    private LinearLayout evidenceBox, digestBox;
+    private TextView state, details, summary, statusPill, warnText, evidenceNote, inventory, digestNote, scheduleLine, inferState;
+    private LinearLayout evidenceBox, digestBox, statsBox;
+    private View pageAnalyze, pageData;
+    private Button tabAnalyze, tabData;
     private Map<Long,String> notes=Collections.emptyMap();
     private Map<Long,Integer> marks=new HashMap<>();
     private Map<Long,Boolean> stars=new HashMap<>();
@@ -82,6 +86,12 @@ public final class MainActivity extends Activity {
         list.setDivider(new android.graphics.drawable.ColorDrawable(0)); list.setDividerHeight(dp(8));
         list.setPadding(dp(16),0,dp(16),dp(24)); list.setClipToPadding(false);
         LinearLayout head=column(); head.setPadding(0,dp(8),0,dp(6));
+        // 两页内容：分析页（可滚动）与数据页（原 ListView）
+        android.widget.ScrollView analyzeScroll=new android.widget.ScrollView(this);
+        analyzeScroll.setBackgroundColor(BG); analyzeScroll.setFillViewport(true);
+        LinearLayout analyze=column(); analyze.setPadding(dp(16),dp(12),dp(16),dp(24));
+        analyzeScroll.addView(analyze);
+        pageAnalyze=analyzeScroll;
 
         LinearLayout brand=new LinearLayout(this); brand.setOrientation(LinearLayout.HORIZONTAL); brand.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout brandText=column(); brandText.addView(text("NIGHT EAR  ·  睡眠声音手记",12,MINT)); brandText.addView(text("夜听",32,INK));
@@ -107,13 +117,19 @@ public final class MainActivity extends Activity {
         digest.addView(text("最近一夜",18,INK)); digest.addView(text("以磨牙为重点的当晚摘要",12,MUTED));
         digestBox=column(); digestBox.setPadding(0,dp(10),0,dp(4)); digest.addView(digestBox);
         digestNote=text("",12,MUTED); digest.addView(digestNote);
-        LinearLayout.LayoutParams dgLp=new LinearLayout.LayoutParams(-1,-2); dgLp.topMargin=dp(4); head.addView(digest,dgLp);
+        LinearLayout.LayoutParams dgLp=new LinearLayout.LayoutParams(-1,-2); dgLp.topMargin=dp(4); analyze.addView(digest,dgLp);
 
         LinearLayout ev=column(); ev.setPadding(dp(18),dp(16),dp(18),dp(16)); ev.setBackground(pill(PANEL2,18));
         ev.addView(text("采样账本",18,INK)); ev.addView(text("只保存触发片段，不写整夜录音",12,MUTED));
         evidenceBox=column(); evidenceBox.setPadding(0,dp(10),0,dp(4)); ev.addView(evidenceBox);
         evidenceNote=text("",12,MUTED); ev.addView(evidenceNote);
-        LinearLayout.LayoutParams evLp=new LinearLayout.LayoutParams(-1,-2); evLp.topMargin=dp(4); head.addView(ev,evLp);
+        LinearLayout.LayoutParams evLp=new LinearLayout.LayoutParams(-1,-2); evLp.topMargin=dp(10); analyze.addView(ev,evLp);
+
+        // 声音分布（原弹窗内容，改为直接铺在分析页）
+        LinearLayout dist=column(); dist.setPadding(dp(18),dp(16),dp(18),dp(16)); dist.setBackground(pill(PANEL,18));
+        dist.addView(text("声音分布",18,INK)); dist.addView(text("按当前所选夜晚统计，条形表示时长占比",12,MUTED));
+        statsBox=column(); statsBox.setPadding(0,dp(10),0,dp(4)); dist.addView(statsBox);
+        analyze.addView(dist,evLp);
 
         LinearLayout.LayoutParams slp=new LinearLayout.LayoutParams(-1,-2); slp.topMargin=dp(20);
         head.addView(text("夜间记录",22,INK),slp); head.addView(text("当日 12:00 至次日 12:00 归为同一夜",12,MUTED));
@@ -129,24 +145,49 @@ public final class MainActivity extends Activity {
         markFilterBtn.setOnClickListener(v->{filterMark=filterMark==-3?-2:-3;saveFilter();displayNight();});
         timeFilter.setOnClickListener(v->editFilter());
         LinearLayout actions=new LinearLayout(this); actions.setOrientation(LinearLayout.HORIZONTAL);
-        Button stats=button("声音分布"); styleSecondary(stats); stats.setOnClickListener(v->showStats());
         batch=button("批量删除"); styleSecondary(batch); batch.setEnabled(false); batch.setOnClickListener(v->selectForDelete());
         Button wipe=button("清空全部"); styleSecondary(wipe); wipe.setOnClickListener(v->confirmDeleteAll());
-        actions.addView(stats,new LinearLayout.LayoutParams(0,-2,1));
-        LinearLayout.LayoutParams blp=new LinearLayout.LayoutParams(0,-2,1); blp.leftMargin=dp(8); actions.addView(batch,blp);
+        actions.addView(batch,new LinearLayout.LayoutParams(0,-2,1));
         LinearLayout.LayoutParams wlp=new LinearLayout.LayoutParams(0,-2,1); wlp.leftMargin=dp(8); actions.addView(wipe,wlp);
         LinearLayout.LayoutParams alp=new LinearLayout.LayoutParams(-1,-2); alp.topMargin=dp(8); head.addView(actions,alp);
-        Button dataset=button("导出训练数据集（ZIP）"); styleSecondary(dataset);
+        LinearLayout inferRow=new LinearLayout(this); inferRow.setOrientation(LinearLayout.HORIZONTAL);
+        Button inferBtn=button("重新推理"); styleSecondary(inferBtn);
+        inferBtn.setOnClickListener(v->{if(!filesLocked()){InferService.start(this);toast("已开始在后台重算全部片段");}});
+        Button importModelBtn=button("导入模型"); styleSecondary(importModelBtn);
+        importModelBtn.setOnClickListener(v->importModel());
+        inferRow.addView(inferBtn,new LinearLayout.LayoutParams(0,-2,1));
+        LinearLayout.LayoutParams imp=new LinearLayout.LayoutParams(0,-2,1); imp.leftMargin=dp(8); inferRow.addView(importModelBtn,imp);
+        LinearLayout.LayoutParams irp=new LinearLayout.LayoutParams(-1,-2); irp.topMargin=dp(8); head.addView(inferRow,irp);
+        inferState=text("",12,MUTED);
+        LinearLayout.LayoutParams isp=new LinearLayout.LayoutParams(-1,-2); isp.topMargin=dp(6); head.addView(inferState,isp);
+        Button dataset=button("导出训练数据集（可筛选）"); styleSecondary(dataset);
         LinearLayout.LayoutParams dlp=new LinearLayout.LayoutParams(-1,-2); dlp.topMargin=dp(8); head.addView(dataset,dlp);
         dataset.setOnClickListener(v->prepareDatasetExport());
         inventory=text("正在统计…",12,MINT); head.addView(inventory);
         summary=text("正在读取片段…",13,MUTED); head.addView(summary);
         if(saved!=null)exportName=saved.getString("exportName");
         View edge=new View(this); edge.setBackgroundColor(0xff2c3a55);
+        // 两页内容区
+        FrameLayout pages=new FrameLayout(this);
+        analyzeScroll.setVisibility(View.VISIBLE);
+        list.setVisibility(View.GONE);
+        pages.addView(analyzeScroll,new FrameLayout.LayoutParams(-1,-1));
+        pages.addView(list,new FrameLayout.LayoutParams(-1,-1));
+        pageData=list;
+        // 底部菜单
+        LinearLayout nav=new LinearLayout(this); nav.setOrientation(LinearLayout.HORIZONTAL);
+        nav.setBackgroundColor(PANEL); nav.setPadding(0,dp(6),0,dp(6));
+        tabAnalyze=navTab("分析"); tabData=navTab("数据");
+        tabAnalyze.setOnClickListener(v->switchPage(true));
+        tabData.setOnClickListener(v->switchPage(false));
+        nav.addView(tabAnalyze,new LinearLayout.LayoutParams(0,-2,1));
+        nav.addView(tabData,new LinearLayout.LayoutParams(0,-2,1));
         root.addView(sticky,new LinearLayout.LayoutParams(-1,-2));
         root.addView(edge,new LinearLayout.LayoutParams(-1,dp(1)));
-        root.addView(list,new LinearLayout.LayoutParams(-1,0,1));
+        root.addView(pages,new LinearLayout.LayoutParams(-1,0,1));
+        root.addView(nav,new LinearLayout.LayoutParams(-1,-2));
         list.addHeaderView(head,null,false); list.setAdapter(adapter); setContentView(root);
+        updateTabs();
         if(saved!=null){ permissionPending=saved.getBoolean("perm"); String n=saved.getString("night"); if(n!=null) night=LocalDate.parse(n); }
         Scheduler.reschedule(this);
         filterMark=prefs.getInt("filter_mark",-2);
@@ -169,6 +210,22 @@ public final class MainActivity extends Activity {
     private boolean starting(){return startingUntil>SystemClock.elapsedRealtime();}
     private boolean busy(){return Monitor.status!=null || starting() || stopping;}
     private final Runnable tick=new Runnable(){public void run(){if(!visible)return; render(); if(busy() && SystemClock.elapsedRealtime()-lastScan>15000)scan(); main.postDelayed(this,500);}};
+    private Button navTab(String label){
+        Button b=new Button(this); b.setText(label); b.setAllCaps(false);
+        b.setTextSize(14); b.setBackgroundColor(0); b.setPadding(0,dp(8),0,dp(8));
+        return b;
+    }
+    private void switchPage(boolean analyze){
+        analyzeNow=analyze;
+        pageAnalyze.setVisibility(analyze?View.VISIBLE:View.GONE);
+        pageData.setVisibility(analyze?View.GONE:View.VISIBLE);
+        updateTabs();
+    }
+    private void updateTabs(){
+        tabAnalyze.setTextColor(analyzeNow?MINT:MUTED);
+        tabData.setTextColor(analyzeNow?MUTED:MINT);
+    }
+    private boolean analyzeNow=true;
     private void render(){
         String s=Monitor.status; if(s!=null)startingUntil=0; else if(stopping)stopping=false;
         if(startingUntil!=0 && !starting()){startingUntil=0;message="服务未启动，请检查麦克风权限后重试。";}
@@ -187,7 +244,17 @@ public final class MainActivity extends Activity {
         toggle.setEnabled(!stopping && !permissionPending && !fileWorking && exportName==null);
         toggle.setText(active?"停止监测":"开始监测"); toggle.setBackground(pill(active?SOFT:MINT,14));
         scheduleLine.setText(scheduleSummary());
+        if(inferState!=null){
+            String is=InferService.running?"推理中…":(InferService.status==null?"":InferService.status);
+            inferState.setText(is);
+            inferState.setTextColor(InferService.running?WARN:MUTED);
+        }
+        // 推理写完 model.tsv 后自动刷新列表（检测文件修改时间）
+        File mf=new File(getFilesDir(),"model.tsv");
+        long mm=mf.exists()?mf.lastModified():0;
+        if(mm!=modelMtime){modelMtime=mm;if(mm>0)scan();}
     }
+    private long modelMtime;
     private boolean granted(String p){return checkSelfPermission(p)==PackageManager.PERMISSION_GRANTED;}
     private void requestStart(){
         if(!prefs.getBoolean(KEY_CONSENT,false)){ confirmOnce(); return; }
@@ -267,7 +334,20 @@ public final class MainActivity extends Activity {
     private static final class Clip {
         final File file; final long millis; final ZonedDateTime time;
         int kind, autoKind; boolean manual, starred;
+        float modelP=-1; // 模型磨牙概率，-1=未推理
         Clip(File f,int k,long ms,long stamp,ZoneId zone){file=f;kind=k;autoKind=k;millis=ms;time=Instant.ofEpochMilli(stamp).atZone(zone);}
+    }
+    /** 读 model.tsv: clip_id \t p_grind \t verdict \t version */
+    private Map<Long,Float> readModel(){
+        Map<Long,Float> out=new HashMap<>();
+        try(BufferedReader r=new BufferedReader(new InputStreamReader(new FileInputStream(new File(getFilesDir(),"model.tsv")),StandardCharsets.UTF_8))){
+            String line;
+            while((line=r.readLine())!=null){
+                String[] p=line.split("\t");
+                if(p.length>=2)try{out.put(Long.parseLong(p[0]),Float.parseFloat(p[1]));}catch(NumberFormatException ignored){}
+            }
+        }catch(IOException ignored){}
+        return out;
     }
     private static long u32(RandomAccessFile in)throws IOException{return Integer.toUnsignedLong(Integer.reverseBytes(in.readInt()));}
     private static long wavMillis(File f)throws IOException{
@@ -282,10 +362,14 @@ public final class MainActivity extends Activity {
     private void scan(){final int version=++generation;lastScan=SystemClock.elapsedRealtime(); File dir=new File(getFilesDir(),"clips");
         io.execute(()->{NavigableMap<LocalDate,List<Clip>> found=new TreeMap<>(Collections.reverseOrder()); ZoneId zone=ZoneId.systemDefault(); File[] files=dir.listFiles();
             Map<Long,Integer> foundMarks=readMarks(); Map<Long,Boolean> foundStars=readStars();
+            Map<Long,Float> foundModel=readModel();
             if(files!=null)for(File f:files){if(Thread.currentThread().isInterrupted())return;Matcher m=FILE.matcher(f.getName());if(!m.matches())continue;
                 try{long stamp=Long.parseLong(m.group(1)),ms=wavMillis(f); if(ms<0)continue;Clip c=new Clip(f,Arrays.asList(LABEL).indexOf(m.group(2)),ms,stamp,zone);
                     Integer mk=foundMarks.get(stamp); if(mk!=null && mk>=0 && mk<4){c.kind=mk;c.manual=true;}
                     Boolean st=foundStars.get(stamp); if(st!=null)c.starred=st;
+                    Float mp=foundModel.get(stamp); if(mp!=null)c.modelP=mp;
+                    // 模型判定仅在无人工标记时生效：>=0.8 自动采纳磨牙，0.5~0.8 保留规则标签但标「疑似」
+                    if(!c.manual && mp!=null && mp>=0.8f)c.kind=1;
                     LocalDate date=c.time.toLocalDate(); if(c.time.getHour()<12)date=date.minusDays(1);found.computeIfAbsent(date,key->new ArrayList<>()).add(c);
                 }catch(IOException | NumberFormatException ignored){} }
             for(List<Clip> group:found.values())group.sort((a,b)->b.time.compareTo(a.time));
@@ -421,7 +505,7 @@ public final class MainActivity extends Activity {
         int all=0;for(List<Clip> l:nights.values())all+=l.size();
         inventory.setText(nights.isEmpty()?"全部录音：0 个片段":"全部录音："+all+" 个片段 · "+nights.size()+" 个夜晚");
         summary.setText(clips.isEmpty()?"还没有声音片段。完成一次监测后，在这里查看记录。":b.toString());
-        renderEvidence();renderDigest();adapter.notifyDataSetChanged();}
+        renderEvidence();renderDigest();renderStats();adapter.notifyDataSetChanged();}
     private static String signed(int n){return (n>=0?"+":"")+n;}
     /** 最近一夜的摘要：磨牙段数与时长居首，附集中时段和与前一晚的对比。 */
     private void renderDigest(){
@@ -453,8 +537,10 @@ public final class MainActivity extends Activity {
         }
         digestNote.setText(note.toString());
     }
-    private void showStats(){
-        LinearLayout box=column(); box.setPadding(dp(20),dp(10),dp(20),dp(16)); box.setBackgroundColor(BG);
+    /** 声音分布铺在分析页：每次 displayNight 刷新，不再弹窗。 */
+    private void renderStats(){
+        if(statsBox==null)return;
+        LinearLayout box=statsBox; box.removeAllViews();
         if(clips.isEmpty()) box.addView(text("还没有已保存的声音片段。完成一次监测后，再来查看分布。",16,MUTED));
         else {
             int[] counts=new int[4], bins=new int[8]; long[] lengths=new long[4]; long total=0;
@@ -485,7 +571,6 @@ public final class MainActivity extends Activity {
                 box.addView(text(rate>50?"自动判定与人工分歧较大，训练请以人工标签为准。":rate>20?"自动判定可作参考，人工纠正仍必要。":"自动判定与人工较一致，可用它预标注再人工复核。",13,MINT));
             }
         }
-        android.widget.ScrollView scroll=new android.widget.ScrollView(this);scroll.addView(box);new AlertDialog.Builder(this).setTitle("声音分布").setView(scroll).setPositiveButton("关闭",null).show();
     }
     private void statRow(LinearLayout box,String name,String value,double fraction,int color){
         box.addView(text(name+"    "+value,15,INK));android.widget.ProgressBar bar=new android.widget.ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);bar.setMax(1000);bar.setProgress((int)Math.round(1000*fraction));bar.setProgressTintList(android.content.res.ColorStateList.valueOf(color));bar.setContentDescription(name+" "+value);box.addView(bar,new LinearLayout.LayoutParams(-1,dp(8)));
@@ -642,7 +727,7 @@ public final class MainActivity extends Activity {
         });
     }
     private void finishFileTask(String result,boolean refresh){main.post(()->{
-        fileWorking=false;if(refresh)fileRevision++;
+        fileWorking=false;exportClips=null;if(refresh)fileRevision++;
         Toast.makeText(getApplicationContext(),result,Toast.LENGTH_LONG).show();
         if(visible && !isDestroyed())render();
     });}
@@ -653,24 +738,103 @@ public final class MainActivity extends Activity {
             .setType("audio/wav").putExtra(Intent.EXTRA_TITLE,exportName);
         try{startActivityForResult(intent,EXPORT_WAV);}catch(RuntimeException e){exportName=null;toast("无法打开保存位置选择器");}render();
     }
-    /** 导出全部片段为标准训练集 ZIP：manifest.tsv + 原始特征表 + WAV + 会话账本。 */
+    /** 导出片段为标准训练集 ZIP：先选夜晚与标签范围，再选保存位置。 */
     private void prepareDatasetExport(){
         if(filesLocked())return;
-        int total=0,manual=0; for(List<Clip> l:nights.values())for(Clip c:l){total++;if(c.manual)manual++;}
+        int total=0; for(List<Clip> l:nights.values())total+=l.size();
         if(total==0){toast("还没有可导出的片段");return;}
+        // 第一步：按夜晚勾选（默认全选）
+        LocalDate[] days=nights.keySet().toArray(new LocalDate[0]);
+        String[] dayNames=new String[days.length];
+        for(int i=0;i<days.length;i++)dayNames[i]=days[i]+" 夜 · "+nights.get(days[i]).size()+" 段";
+        boolean[] checked=new boolean[days.length]; Arrays.fill(checked,true);
+        AlertDialog dayDialog=new AlertDialog.Builder(this).setTitle("导出① 选择夜晚（可多选）")
+            .setMultiChoiceItems(dayNames,checked,(d,i,on)->{})
+            .setNeutralButton("全选/全不选",null).setNegativeButton("取消",null)
+            .setPositiveButton("下一步",(d,w)->{
+                ListView lv=((AlertDialog)d).getListView();
+                final List<Clip> picked=new ArrayList<>();
+                for(int i=0;i<days.length;i++)if(lv.isItemChecked(i))picked.addAll(nights.get(days[i]));
+                if(picked.isEmpty()){toast("至少选一个夜晚");return;}
+                chooseExportScope(picked);
+            }).create();
+        dayDialog.setOnDismissListener(d->{});dayDialog.show();
+        dayDialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v->{
+            ListView lv=dayDialog.getListView();boolean all=lv.getCheckedItemCount()!=days.length;
+            for(int i=0;i<days.length;i++)lv.setItemChecked(i,all);
+        });
+    }
+    /** 第二步：在勾选的夜晚里按标签/标记范围再筛。 */
+    private void chooseExportScope(final List<Clip> picked){
+        String[] scopes={"全部片段","只看我标记的","只看未标记的","只看磨牙","只看星标"};
+        final int[] scope={0};
+        new AlertDialog.Builder(this).setTitle("导出② 筛选范围")
+            .setSingleChoiceItems(scopes,0,(d,i)->scope[0]=i)
+            .setNegativeButton("取消",null)
+            .setPositiveButton("下一步",(d,w)->{
+                List<Clip> out=new ArrayList<>();
+                for(Clip c:picked){
+                    switch(scope[0]){
+                        case 1: if(!c.manual && !c.starred)continue; break;
+                        case 2: if(c.manual||c.starred)continue; break;
+                        case 3: if(c.kind!=1)continue; break;
+                        case 4: if(!c.starred)continue; break;
+                        default: break;
+                    }
+                    out.add(c);
+                }
+                if(out.isEmpty()){toast("这个范围内没有片段");return;}
+                confirmExport(out);
+            }).show();
+    }
+    /** 第三步：确认数量并选保存位置。 */
+    private void confirmExport(final List<Clip> picked){
+        int manual=0;for(Clip c:picked)if(c.manual)manual++;
         new AlertDialog.Builder(this).setTitle("导出训练数据集")
-            .setMessage("打包全部 "+total+" 个片段，其中已人工确认 "+manual+" 个。\n\nZIP 内含：manifest.tsv（每条片段的标签与来源）、notes.tsv（自动判定特征）、marks.tsv（人工标签）、stars.tsv（星标）、sessions.tsv（监听账本）、clips/（WAV 原文）。\n\n不上传、不联网，仅在本机打包后由你选择保存位置。")
+            .setMessage("打包 "+picked.size()+" 个片段，其中已人工确认 "+manual+" 个。\n\nZIP 内含：manifest.tsv（每条片段的标签与来源）、notes.tsv（自动判定特征）、marks.tsv（人工标签）、stars.tsv（星标）、sessions.tsv（监听账本）、clips/（WAV 原文）。\n\n不上传、不联网，仅在本机打包后由你选择保存位置。")
             .setPositiveButton("选择保存位置",(d,w)->{
                 exportName="nightear-dataset-"+new java.text.SimpleDateFormat("yyyyMMdd-HHmm",Locale.CHINA).format(new Date())+".zip";
+                exportClips=new ArrayList<>(picked);
                 datasetExport=true;
                 Intent intent=new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
                     .setType("application/zip").putExtra(Intent.EXTRA_TITLE,exportName);
-                try{startActivityForResult(intent,EXPORT_DATASET);}catch(RuntimeException e){exportName=null;datasetExport=false;toast("无法打开保存位置选择器");}
+                try{startActivityForResult(intent,EXPORT_DATASET);}catch(RuntimeException e){exportName=null;exportClips=null;datasetExport=false;toast("无法打开保存位置选择器");}
                 render();
-            }).setNegativeButton("取消",null).show();
+            }).setNegativeButton("取消",(d,w)->exportClips=null).show();
+    }
+    /** 从系统文件选择器导入 .model 文件，替换自定义模型。 */
+    private void importModel(){
+        if(filesLocked())return;
+        Intent intent=new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+            .setType("*/*").putExtra(Intent.EXTRA_TITLE,"grind.model");
+        try{startActivityForResult(intent,IMPORT_MODEL);}catch(RuntimeException e){toast("无法打开文件选择器");}
+    }
+    private void finishImportModel(Uri src){
+        fileWorking=true;render();
+        fileWorker.execute(()->{
+            File dest=new File(getFilesDir(),ModelInfer.CUSTOM);
+            File tmp=new File(getFilesDir(),".model-tmp");
+            boolean ok=false;
+            try(InputStream in=getContentResolver().openInputStream(src);FileOutputStream out=new FileOutputStream(tmp)){
+                if(in==null)throw new IOException();
+                byte[] b=new byte[16384];int n;
+                while((n=in.read(b))!=-1)out.write(b,0,n);
+                out.getFD().sync();
+                // 校验：能加载成功才替换
+                if(ModelInfer.loadFile(tmp)==null)throw new IOException("bad model");
+                ok=tmp.renameTo(dest);
+                if(!ok){if(dest.exists())dest.delete();ok=tmp.renameTo(dest);}
+            }catch(Exception e){ok=false;tmp.delete();}
+            final boolean done=ok;
+            finishFileTask(done?"模型已导入，重启推理即可生效":"模型文件无效或导入失败",false);
+        });
     }
     @Override protected void onActivityResult(int request,int result,Intent data){
         super.onActivityResult(request,result,data);
+        if(request==IMPORT_MODEL){
+            if(result==RESULT_OK && data!=null && data.getData()!=null)finishImportModel(data.getData());
+            return;
+        }
         if(request!=EXPORT_WAV && request!=EXPORT_DATASET)return;
         boolean dataset=request==EXPORT_DATASET;
         String name=exportName;exportName=null;
@@ -696,9 +860,10 @@ public final class MainActivity extends Activity {
             try(OutputStream raw=getContentResolver().openOutputStream(dest,"wt")){
                 if(raw==null)throw new IOException();
                 try(ZipOutputStream zip=new ZipOutputStream(new BufferedOutputStream(raw))){
-                    StringBuilder m=new StringBuilder("clip_id\ttime\tnight\tduration_ms\tauto_label\thuman_label\tfinal_label\tlabel_source\tstarred\tactive_s\tlow_ratio\tpitch_ratio\thigh_ratio\tvolume_cv\tfile\n");
+                    StringBuilder m=new StringBuilder("clip_id\ttime\tnight\tduration_ms\tauto_label\thuman_label\tfinal_label\tlabel_source\tstarred\tactive_s\tlow_ratio\tpitch_ratio\thigh_ratio\tvolume_cv\tmodel_p\tfile\n");
                     Map<Long,String> noteLines=readNoteLines();
-                    List<Clip> all=new ArrayList<>(); for(List<Clip> l:nights.values())all.addAll(l);
+                    List<Clip> all=exportClips!=null?new ArrayList<>(exportClips):new ArrayList<>();
+                    if(exportClips==null)for(List<Clip> l:nights.values())all.addAll(l);
                     Collections.sort(all,(a,b)->Long.compare(stampOf(a),stampOf(b)));
                     for(Clip c:all){
                         if(Thread.currentThread().isInterrupted())return;
@@ -716,7 +881,9 @@ public final class MainActivity extends Activity {
                          .append(auto).append('\t').append(human).append('\t').append(finalL).append('\t')
                          .append(src).append('\t').append(c.starred).append('\t')
                          .append(active).append('\t').append(low).append('\t').append(pitch).append('\t')
-                         .append(high).append('\t').append(cv).append('\t').append(c.file.getName()).append('\n');
+                         .append(high).append('\t').append(cv).append('\t')
+                         .append(c.modelP>=0?String.format(Locale.US,"%.4f",c.modelP):"").append('\t')
+                         .append(c.file.getName()).append('\n');
                         zip.putNextEntry(new ZipEntry("clips/"+c.file.getName()));
                         try(InputStream in=new FileInputStream(c.file)){byte[] buf=new byte[32768];int n;while((n=in.read(buf))!=-1)zip.write(buf,0,n);}
                         zip.closeEntry();
@@ -739,6 +906,7 @@ public final class MainActivity extends Activity {
                         +"active_s  响声时长（秒）\n"
                         +"low_ratio / pitch_ratio / high_ratio  低频、浊音、高频宽带帧占比（%）\n"
                         +"volume_cv  音量波动系数\n"
+                        +"model_p   端侧模型磨牙概率（0~1，空=未推理）\n"
                         +"file      clips/ 目录内的 WAV 文件名\n\n"
                         +"训练建议：优先用 human_label 非空且 label_source=human 的样本作金标；\n"
                         +"按 night 划分训练集与测试集，避免同夜片段同时出现在两边造成虚高。\n").getBytes(StandardCharsets.UTF_8));
@@ -768,24 +936,35 @@ public final class MainActivity extends Activity {
         public int getCount(){return shown.size();} public Clip getItem(int i){return shown.get(i);} public long getItemId(int i){return i;}
         public View getView(int i,View recycled,ViewGroup parent){
             Clip c=getItem(i);LinearLayout row=new LinearLayout(MainActivity.this);row.setOrientation(LinearLayout.HORIZONTAL);
-            row.setGravity(Gravity.CENTER_VERTICAL);row.setPadding(dp(12),dp(10),dp(10),dp(10));row.setBackground(pill(PANEL,14));
-            View stripe=new View(MainActivity.this);stripe.setBackgroundColor(KIND_COLOR[c.kind]);
-            LinearLayout.LayoutParams sp=new LinearLayout.LayoutParams(dp(4),dp(38));sp.rightMargin=dp(12);row.addView(stripe,sp);
+            row.setGravity(Gravity.CENTER_VERTICAL);row.setPadding(dp(12),dp(7),dp(10),dp(7));row.setBackground(pill(PANEL,14));
+            View stripe=new View(MainActivity.this);stripe.setBackgroundColor(KIND_COLOR[c.manual?c.kind:c.autoKind]);
+            LinearLayout.LayoutParams sp=new LinearLayout.LayoutParams(dp(4),dp(40));sp.rightMargin=dp(10);row.addView(stripe,sp);
             LinearLayout info=column();
-            TextView kindView=text((c.starred?"★ ":"")+(c.manual?"":"疑似 ")+NAME[c.kind]+(c.manual||c.starred?"":" · 点此标记"),16,c.manual||c.starred?MINT:INK);
-            kindView.setOnClickListener(v->{if(!filesLocked())markClip(c,v);});
-            info.addView(kindView);
-            info.addView(text(CLOCK.format(c.time)+" · "+duration(c.millis),12,MUTED));
+            info.addView(text(CLOCK.format(c.time)+" · "+duration(c.millis)+(c.starred?" ★":""),12,MUTED));
+            // 一行三个来源标签：规则自动 / 模型推理 / 人工标注，颜色区分，点「人」标签可改标注
+            LinearLayout tri=new LinearLayout(MainActivity.this);tri.setOrientation(LinearLayout.HORIZONTAL);
+            LinearLayout.LayoutParams gap=new LinearLayout.LayoutParams(-2,-2);gap.leftMargin=dp(4);
+            tri.addView(tagChip("自 "+NAME[c.autoKind],KIND_COLOR[c.autoKind]));
+            String modelTag=c.modelP<0?"模 —":(c.modelP>=0.5f?"模 磨牙"+Math.round(c.modelP*100)+"%":"模 其他");
+            tri.addView(tagChip(modelTag,c.modelP>=0.5f?WARN:MUTED),gap);
+            TextView humanChip=tagChip(c.manual?"人 "+NAME[c.kind]:"人 未标",c.manual?MINT:MUTED);
+            humanChip.setOnClickListener(v->{if(!filesLocked())markClip(c,v);});
+            tri.addView(humanChip,gap);
+            info.addView(tri);
             row.addView(info,new LinearLayout.LayoutParams(0,-2,1));
             Button listen=miniButton(playing!=null && playing.file.equals(c.file)?"停止":"回听"),more=miniButton("更多");
             listen.setEnabled(!filesLocked());more.setEnabled(!filesLocked());listen.setOnClickListener(v->{if(!filesLocked())play(c);});
             more.setOnClickListener(v->{if(filesLocked())return;LocalDate day=night;PopupMenu menu=new PopupMenu(MainActivity.this,more);
                 menu.getMenu().add(0,1,0,"导出 WAV…");menu.getMenu().add(0,3,1,"标记 / 确认类型…");menu.getMenu().add(0,2,2,"删除片段…");
                 menu.setOnMenuItemClickListener(item->{if(!filesLocked() && Objects.equals(day,night)){if(item.getItemId()==1)chooseDestination(c);else if(item.getItemId()==3)markClip(c,more);else confirmDelete(day,Collections.singletonList(c));}return true;});menu.show();});
-            row.addView(listen);row.addView(more);return row;}}
+            row.addView(listen);
+            LinearLayout.LayoutParams mp=new LinearLayout.LayoutParams(-2,-2);mp.leftMargin=dp(8);
+            row.addView(more,mp);return row;}}
     private int dp(int n){return Math.round(getResources().getDisplayMetrics().density*n);} private LinearLayout column(){LinearLayout l=new LinearLayout(this);l.setOrientation(LinearLayout.VERTICAL);return l;}
     private GradientDrawable pill(int color,int radius){GradientDrawable g=new GradientDrawable();g.setColor(color);g.setCornerRadius(dp(radius));return g;}
     private void styleSecondary(Button b){b.setBackground(pill(PANEL2,12));b.setTextColor(INK);b.setAllCaps(false);b.setTextSize(14);b.setMinimumHeight(dp(44));}
+    private TextView tagChip(String s,int color){TextView t=new TextView(this);t.setText(s);t.setTextSize(11);
+        t.setTextColor(color);t.setBackground(pill(PANEL2,6));t.setPadding(dp(5),dp(1),dp(5),dp(1));return t;}
     private Button miniButton(String s){Button b=button(s);b.setTextSize(12);b.setBackground(pill(PANEL2,10));b.setTextColor(INK);
         b.setMinWidth(dp(50));b.setMinimumWidth(dp(50));b.setMinHeight(dp(34));b.setMinimumHeight(dp(34));b.setPadding(dp(8),0,dp(8),0);return b;}
     private TextView text(String s,int size,int color){TextView t=new TextView(this);t.setText(s);t.setTextColor(color);t.setTextSize(size);t.setPadding(0,dp(4),0,dp(4));if(size>=20)t.setTypeface(Typeface.DEFAULT,Typeface.BOLD);return t;}

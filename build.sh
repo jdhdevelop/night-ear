@@ -31,6 +31,10 @@ else
 fi
 "$B/aapt2" link -I "$JAR" --manifest "$ROOT/AndroidManifest.xml" -o "$OUT/base.apk"
 jar uf "$OUT/base.apk" -C "$OUT/dex" classes.dex
+# 打包 assets（模型文件等）；用 jar 逐个加入，保留 assets/ 前缀
+if [ -d "$ROOT/assets" ]; then
+  (cd "$ROOT" && find assets -type f -print0 | while IFS= read -r -d '' f; do jar uf "$OUT/base.apk" "$f"; done)
+fi
 "$B/zipalign" -f 4 "$OUT/base.apk" "$OUT/aligned.apk"
 
 KS="${KEYSTORE:-$HOME/.android/debug.keystore}"

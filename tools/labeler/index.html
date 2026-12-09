@@ -47,6 +47,9 @@ kbd{background:var(--bg);border:1px solid var(--line);border-radius:4px;padding:
 <body>
 <header>
   <h1>夜听打标台</h1>
+  <label style="font-size:13px;color:var(--muted)">数据集
+    <select id="dataset" style="font:inherit;background:var(--panel);color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:6px 9px;margin-left:6px"></select>
+  </label>
   <span class="progress">人工标记 <b id="hc">0</b> / <span id="tc">0</span></span>
   <div class="bar"><i id="hbar"></i></div>
   <button id="export">导出标注清单</button>
@@ -58,8 +61,11 @@ kbd{background:var(--bg);border:1px solid var(--line);border-radius:4px;padding:
     <button data-f="all" class="on">全部</button>
     <button data-f="todo">未标</button>
     <button data-f="grind">磨牙</button>
+    <button data-f="turn">翻身</button>
     <button data-f="star">星标</button>
     <button data-f="excluded">不训练</button>
+    <button data-f="modelgrind">模型磨牙</button>
+    <button data-f="check">待核查(漏报)</button>
     <button data-f="trash">回收站</button>
   </div>
   <div class="list" id="list"></div>
@@ -68,6 +74,7 @@ kbd{background:var(--bg);border:1px solid var(--line);border-radius:4px;padding:
   <div id="empty" class="meta">加载中…</div>
   <div id="detail" style="display:none">
     <div class="meta" id="meta"></div>
+    <div id="modelbar" style="display:none;background:var(--panel);border:1px solid var(--line);border-left:3px solid var(--blue);border-radius:8px;padding:10px 14px;margin-bottom:14px;font-size:13px"></div>
     <div class="card">
       <div class="section-title">波形 · 点击定位，拖动选取切点区间</div>
       <canvas id="wave"></canvas>
@@ -103,7 +110,7 @@ kbd{background:var(--bg);border:1px solid var(--line);border-radius:4px;padding:
       </div>
     </div>
     <div class="card hint">
-      <b>快捷键</b>　<kbd>空格</kbd> 播放/暂停　<kbd>1</kbd><kbd>2</kbd><kbd>3</kbd><kbd>4</kbd> 标鼾声/磨牙/人声/其他　<kbd>S</kbd> 星标　<kbd>X</kbd> 不计入训练　<kbd>C</kbd> 切割　<kbd>Del</kbd> 删除　<kbd>←</kbd><kbd>→</kbd> 上/下一段<br>
+      <b>快捷键</b>　<kbd>空格</kbd> 播放/暂停　<kbd>1</kbd><kbd>2</kbd><kbd>3</kbd><kbd>4</kbd><kbd>5</kbd> 标鼾声/磨牙/人声/其他/翻身　<kbd>S</kbd> 星标　<kbd>X</kbd> 不计入训练　<kbd>C</kbd> 切割　<kbd>Del</kbd> 删除　<kbd>←</kbd><kbd>→</kbd> 上/下一段<br>
       <b>规则</b>　能清楚听到磨牙质感就标磨牙，混了翻身、床响也一样。拿不准标其他。切点落在安静处，每段至少 1.2 秒。<br>
       <b>不训练</b>　声音可用但质量存疑（太吵、截断、拿不准）时标排除：清单保留、带 <code>exclude=true</code>，训练时跳过，WAV 不删。<b>删除</b>　文件移到 .trash/ 可还原，导出清单不含已删片段。
     </div>
@@ -112,7 +119,7 @@ kbd{background:var(--bg);border:1px solid var(--line);border-radius:4px;padding:
 </div>
 <div class="toast" id="toast"></div>
 <script>
-const COLOR=["#9db0ff","#78e3c2","#ffb570","#b0bdd4"];
+const COLOR=["#9db0ff","#78e3c2","#ffb570","#b0bdd4","#e08ce0"];
 let state={clips:[],labels:[],names:{}},cur=null,filter="all",decoded=null,cutMode=false,cutMs=0;
 let delArmed=false,delArmTimer=null;
 const $=id=>document.getElementById(id);
@@ -124,6 +131,9 @@ function toast(m){const t=$("toast");t.textContent=m;t.style.display="block";cle
 function load(){
   api("/api/state").then(s=>{
     state=s;
+    const sel=$("dataset"), curName=(s.root||"").split(/[\\/]/).pop();
+    sel.innerHTML=(s.datasets||[]).map(d=>`<option value="${d.name}">${d.name} · ${d.clips}段${d.labeled?" · 已导出":""}</option>`).join("");
+    if(curName)sel.value=curName;
     $("tc").textContent=s.clips.length;
     $("hc").textContent=s.clips.filter(c=>c.label!==null).length;
     $("hbar").style.width=(100*$("hc").textContent/Math.max(1,s.clips.length))+"%";
@@ -131,7 +141,17 @@ function load(){
     $("selL").innerHTML=$("selR").innerHTML=s.labels.map((l,i)=>`<option value="${i}">${s.names[l]}</option>`).join("");
     $("selL").value=3; $("selR").value=1;
     renderList();
-    if(!cur && s.clips.length) select(s.clips[0]);
+    if((!cur || !s.clips.some(c=>c.id===cur.id)) && s.clips.length) select(s.clips[0]);
+    if(!s.clips.length){cur=null;$("detail").style.display="none";$("empty").style.display="block";$("empty").textContent="这个数据集还没有片段"}
+  })
+}
+
+function switchDataset(name){
+  if(!name)return;
+  cur=null;state={clips:[],labels:[],names:{}};
+  post("/api/switch",{name}).then(r=>{
+    if(r.error){toast(r.error);return}
+    toast("已切换到 "+name);load();
   })
 }
 
@@ -142,10 +162,13 @@ function shown(){
     if(filter==="all")return true;
     if(filter==="todo")return c.label===null;
     if(filter==="grind")return c.label===1;
+    if(filter==="turn")return c.label===4;
+    if(filter==="modelgrind")return c.model_label==="grind";
+    if(filter==="check")return c.model_label==="other" && c.label===null;
     if(filter==="star")return c.starred;
     if(filter==="excluded")return c.skip;
     return false;
-  })
+  }).sort((a,b)=>filter==="check"?(b.model_p-a.model_p):0)
 }
 
 function renderList(){
@@ -154,8 +177,11 @@ function renderList(){
     const d=document.createElement("div");
     d.className="item"+(cur&&cur.id===c.id?" sel":"");
     const col=c.label!==null?COLOR[c.label]:"var(--line)";
+    const mtag=c.model_label==null?"":(c.model_label==="grind"
+      ?`<span style='color:var(--mint)' title='模型判磨牙 ${c.model_p}'>M${Math.round(c.model_p*100)}</span>`
+      :`<span style='color:var(--muted)' title='模型判其他 ${c.model_p}'>m${Math.round((1-c.model_p)*100)}</span>`);
     d.innerHTML=`<span class="dot" style="background:${col}"></span>
-      <span class="t">${c.time.slice(11,19)}${c.cut?" <span style='color:var(--muted)'>(切)</span>":""}${c.skip?" <span style='color:var(--amber)'>✕不训练</span>":""}${c.deleted?" <span style='color:var(--amber)'>🗑</span>":""}</span>
+      <span class="t">${c.time.slice(11,19)}${mtag?(" "+mtag):""}${c.cut?" <span style='color:var(--muted)'>(切)</span>":""}${c.skip?" <span style='color:var(--amber)'>✕不训练</span>":""}${c.deleted?" <span style='color:var(--amber)'>🗑</span>":""}</span>
       <span class="d">${(c.duration_ms/1000).toFixed(1)}s</span>${c.starred?'<span class="star">★</span>':""}`;
     d.onclick=()=>select(c);box.appendChild(d);
   })
@@ -165,6 +191,20 @@ function select(c){
   if(typeof disarmDel==="function")disarmDel();
   cur=c;renderList();$("empty").style.display="none";$("detail").style.display="block";
   $("meta").innerHTML=`片段 <b>${c.id}</b> · ${c.time} · 夜 ${c.night} · ${(c.duration_ms/1000).toFixed(2)} 秒 · 自动判定 <b>${state.names[state.labels[c.auto_label]]}</b>`;
+  const mb=$("modelbar");
+  if(c.model_label==null){mb.style.display="none"}
+  else{
+    mb.style.display="block";
+    const ml=c.model_label==="grind"?"磨牙":"其他", mp=Math.round(c.model_p*100);
+    let cmp="";
+    if(c.label!==null){
+      const mine=state.labels[c.label];
+      cmp=(mine===ml)
+        ?`<span style="color:var(--mint)">✓ 与你的标注一致（${state.names[state.labels[c.label]]}）</span>`
+        :`<span style="color:var(--amber)">✗ 与你的标注不同：你标 ${state.names[state.labels[c.label]]}，模型判 ${ml}</span>`;
+    }else cmp='<span style="color:var(--muted)">你还没标这段</span>';
+    mb.innerHTML=`模型判定 <b style="color:var(--blue)">${ml}</b> · 磨牙概率 <b>${c.model_p.toFixed(3)}</b>（${mp}%）　${cmp}`;
+  }
   if(audio){audio.pause();audio.src="";}
   decoded=null;cutMode=false;cutMs=Math.round(c.duration_ms/2);$("cutbox").classList.remove("show");$("cutBtn").classList.remove("on");
   $("undoBtn").style.display=(c.cut && !c.deleted)?"inline-block":"none";
@@ -230,7 +270,7 @@ $("play").onclick=()=>{
   if(!audio)return;
   if(audio.paused){audio.play();$("play").textContent="暂停"}else{audio.pause();$("play").textContent="播放"}
 };
-document.querySelectorAll("#labels button").forEach(b=>b.onclick=()=>setLabel(+b.dataset.l));
+$("labels").onclick=e=>{const b=e.target.closest("button[data-l]");if(b)setLabel(+b.dataset.l)};
 $("starBtn").onclick=()=>{if(!cur)return;post("/api/star",{id:cur.id,star:!cur.starred}).then(()=>{cur.starred=!cur.starred;load();$("starBtn").classList.toggle("on",cur.starred);$("starBtn").textContent=cur.starred?"★ 已星标":"☆ 星标"})};
 $("clearBtn").onclick=()=>{if(!cur)return;post("/api/label",{id:cur.id,label:null}).then(()=>{cur.label=null;load();document.querySelectorAll("#labels button").forEach(b=>b.classList.remove("on"));toast("已清除")})};
 $("prev").onclick=()=>move(-1);$("next").onclick=()=>move(1);
@@ -290,11 +330,12 @@ $("delBtn").onclick=()=>{
 $("restoreBtn").onclick=()=>removeCur(true);
 $("export").onclick=()=>post("/api/export",{}).then(r=>toast("已导出 "+r.clips+" 段（人工 "+r.human+"、排除 "+r.skipped+"、已删 "+r.deleted+"）→ manifest.labeled.tsv"));
 $("refresh").onclick=()=>load();
+$("dataset").onchange=e=>switchDataset(e.target.value);
 
 document.addEventListener("keydown",e=>{
   if(e.target.tagName==="SELECT"||e.target.tagName==="INPUT")return;
   if(e.code==="Space"){e.preventDefault();$("play").click()}
-  else if(e.key>="1"&&e.key<="4"){setLabel(+e.key-1)}
+  else if(e.key>="1"&&e.key<="5"){setLabel(+e.key-1)}
   else if(e.key.toLowerCase()==="s"){$("starBtn").click()}
   else if(e.key.toLowerCase()==="x"){$("skipBtn").click()}
   else if(e.key.toLowerCase()==="c"){$("cutBtn").click()}
